@@ -14,17 +14,21 @@ router = APIRouter()
 
 @router.get("/summary")
 def dashboard_summary(
-    target_date: str | None = Query(None, description="ISO date (YYYY-MM-DD); defaults to today"),
+    target_date: str | None = Query(
+        None,
+        description="ISO date (YYYY-MM-DD); defaults to last 30 days (with fallback to all records)",
+    ),
     db: Session = Depends(get_db),
 ) -> Any:
     """
-    Returns high-level financial totals for the requested date plus open exception
-    count and top-3 exception previews.
+    Returns high-level financial totals for the requested date (or the last 30 days
+    when omitted, falling back to all seeded records if the 30-day window has no
+    totals) plus open exception count and top-3 exception previews.
 
     Totals:
       - expected  = captured payments - refunds - fees
-      - settled   = Sum of settlement amounts whose expected_date equals the date
-      - received  = Sum of bank_transaction amounts credited on that date
+      - settled   = Sum of settlement amounts
+      - received  = Sum of bank_transaction amounts credited
     """
     parsed_date: date | None = None
     if target_date:

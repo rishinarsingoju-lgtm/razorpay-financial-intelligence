@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -23,9 +23,6 @@ from app.models.enums import ExceptionStatus, PaymentStatus
 logger = logging.getLogger(__name__)
 
 def get_dashboard_summary(db: Session, target_date: date | None = None) -> dict[str, Any]:
-    if not target_date:
-        target_date = date.today()
-        
     # Get exceptions count
     exceptions_count = db.execute(
         select(func.count(ReconciliationException.id))
@@ -39,42 +36,66 @@ def get_dashboard_summary(db: Session, target_date: date | None = None) -> dict[
         .limit(3)
     ).scalars().all()
 
-    def calc_totals(d: date) -> dict[str, Decimal]:
-        # expected: payments captured on date - refunds on date - fees on date
+    def calc_totals(
+        *,
+        exact_date: date | None = None,
+        since_date: date | None = None,
+    ) -> dict[str, Decimal]:
+        payment_filters = [Payment.status == PaymentStatus.CAPTURED]
+        refund_filters = []
+        fee_filters = []
+        settlement_filters = []
+        bank_filters = []
+
+        if exact_date is not None:
+            payment_filters.append(func.date(Payment.created_at) == exact_date)
+            refund_filters.append(func.date(Refund.created_at) == exact_date)
+            fee_filters.append(func.date(Payment.created_at) == exact_date)
+            settlement_filters.append(Settlement.expected_date == exact_date)
+            bank_filters.append(BankTransaction.credited_date == exact_date)
+        elif since_date is not None:
+            payment_filters.append(func.date(Payment.created_at) >= since_date)
+            refund_filters.append(func.date(Refund.created_at) >= since_date)
+            fee_filters.append(func.date(Payment.created_at) >= since_date)
+            settlement_filters.append(Settlement.expected_date >= since_date)
+            bank_filters.append(BankTransaction.credited_date >= since_date)
+
+        # expected: captured payments - refunds - fees
         captured_payments = db.execute(
-            select(func.sum(Payment.amount))
-            .filter(Payment.status == PaymentStatus.CAPTURED, func.date(Payment.created_at) == d)
+            select(func.sum(Payment.amount)).filter(*payment_filters)
         ).scalar_one() or Decimal(0)
-        
+
         refunds = db.execute(
-            select(func.sum(Refund.amount))
-            .filter(func.date(Refund.created_at) == d)
+            select(func.sum(Refund.amount)).filter(*refund_filters)
         ).scalar_one() or Decimal(0)
-        
+
         # approximate fees via payment joins
         fees = db.execute(
-            select(func.sum(Fee.amount))
-            .join(Payment)
-            .filter(func.date(Payment.created_at) == d)
+            select(func.sum(Fee.amount)).join(Payment).filter(*fee_filters)
         ).scalar_one() or Decimal(0)
-        
+
         expected = captured_payments - refunds - fees
 
         settled = db.execute(
-            select(func.sum(Settlement.amount))
-            .filter(Settlement.expected_date == d)
+            select(func.sum(Settlement.amount)).filter(*settlement_filters)
         ).scalar_one() or Decimal(0)
 
         received = db.execute(
-            select(func.sum(BankTransaction.amount))
-            .filter(BankTransaction.credited_date == d)
+            select(func.sum(BankTransaction.amount)).filter(*bank_filters)
         ).scalar_one() or Decimal(0)
 
         return {"expected": expected, "settled": settled, "received": received}
 
-    today_totals = calc_totals(target_date)
+    if target_date is not None:
+        totals = calc_totals(exact_date=target_date)
+    else:
+        window_start = date.today() - timedelta(days=30)
+        totals = calc_totals(since_date=window_start)
+        if totals["expected"] == 0 and totals["settled"] == 0 and totals["received"] == 0:
+            totals = calc_totals()
+
     return {
-        "totals": today_totals,
+        "totals": totals,
         "exception_count": exceptions_count,
         "top_exceptions": [
             {
